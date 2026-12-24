@@ -394,18 +394,27 @@ object SimultaneousInterpreter {
     }
 
     private fun launchSpeechRecognizerLoop(ctx: Context) {
-        if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
+        val onDeviceOk = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx) }.getOrDefault(false)
+        val cloudOrSysOk = runCatching { SpeechRecognizer.isRecognitionAvailable(ctx) }.getOrDefault(false)
+        if (!onDeviceOk && !cloudOrSysOk) {
             _state.update {
                 it.copy(
                     running = false,
-                    statusText = "本机未启用系统语音识别服务，请在系统设置开启语音服务或使用下方文本测试 / Gemini Live",
+                    statusText = "本机未找到系统语音识别引擎（请在系统设置→语音输入中启用 Google 语音识别与合成，或切到 Gemini Live 在线）",
                 )
             }
             isActive.set(false)
             return
         }
         runCatching { speechRecognizer?.destroy() }
-        val sr = SpeechRecognizer.createSpeechRecognizer(ctx)
+        val sr = if (onDeviceOk && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx) }.getOrElse {
+                SpeechRecognizer.createSpeechRecognizer(ctx)
+            }
+        } else {
+            SpeechRecognizer.createSpeechRecognizer(ctx)
+        }
         speechRecognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
