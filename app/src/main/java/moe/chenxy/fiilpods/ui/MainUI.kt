@@ -182,7 +182,7 @@ fun MainUI(
      */
     val ldacHeadsetSeen = remember { mutableStateOf(false) }
     val tabs = remember { MainTab.entries.toList() }
-    var selectedTab by remember { mutableStateOf(MainTab.Module) }
+    var selectedTab by remember { mutableStateOf(MainTab.DirectF048) }
     var hasAppliedDefaultTab by remember { mutableStateOf(false) }
     var hasAutoOpenedConnectedDevice by remember { mutableStateOf(false) }
     var bluetoothState by remember { mutableStateOf(readBluetoothState(context)) }
@@ -270,7 +270,11 @@ fun MainUI(
 
     LaunchedEffect(canShowDetailPage) {
         if (!hasAppliedDefaultTab) {
-            selectedTab = if (canShowDetailPage) MainTab.Earphones else MainTab.Module
+            selectedTab = when {
+                canShowDetailPage -> MainTab.Earphones
+                xposedService == null -> MainTab.DirectF048
+                else -> MainTab.Module
+            }
             hasAppliedDefaultTab = true
         }
     }

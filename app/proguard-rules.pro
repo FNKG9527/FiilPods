@@ -42,3 +42,20 @@
     public static **[] values();
     public static ** valueOf(java.lang.String);
 }
+
+# ===== Google ML Kit On-Device Translation & Firebase ComponentRegistrar =====
+# MlKitComponentDiscoveryService 通过 Manifest metadata 反射加载 TranslateRegistrar / CommonRegistrar，
+# R8 裁剪或混淆会导致 MlKitContext.get(TranslatorImpl.Factory) 返回 null 触发 NPE。
+-keep class * implements com.google.firebase.components.ComponentRegistrar { *; }
+-keep class com.google.firebase.components.** { *; }
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.internal.mlkit_translate.** { *; }
+-keep class com.google.android.gms.internal.mlkit_common.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+-dontwarn okhttp3.**
+-dontwarn okio.**
+
+# ===== Sherpa-ONNX JNI 端侧流式离线语音识别 =====
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-dontwarn com.k2fsa.sherpa.onnx.**

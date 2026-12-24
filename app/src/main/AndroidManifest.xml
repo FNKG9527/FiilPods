@@ -3,6 +3,10 @@
 
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <!-- Android 13 (API 33) 起，发通知必须同时具备这两条：
          ① manifest 声明 POST_NOTIFICATIONS（否则 NotificationManager.notify 直接被丢）
          ② 运行时用户授权（否则通知栏里什么都不出现）
@@ -11,12 +15,20 @@
     <!-- 部分 ROM 上焦点通知（MIUI 强提示）还会检查 FOREGROUND_SERVICE，
          这里一并声明，避免被 NotificationManager 的服务白名单拦下。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
     <queries>
         <package android:name="com.android.bluetooth" />
         <package android:name="com.android.settings" />
         <package android:name="com.fengeek.f002" />
+        <!-- Android 11+ 包可见性要求：必须声明以下两个 intent，否则 SpeechRecognizer.isRecognitionAvailable() 与 TTS 会恒返回不可用 -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
     </queries>
 
     <application
@@ -26,8 +38,14 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:extractNativeLibs="false"
         android:enableOnBackInvokedCallback="true"
+        android:usesCleartextTraffic="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.FiilPods">
+
+        <service
+            android:name="moe.chenxy.fiilpods.f048.PlaybackCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
 
         <activity-alias
             android:name=".LauncherActivity"

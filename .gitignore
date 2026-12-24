@@ -48,3 +48,6 @@ _dev/
 
 # 版本拓扑重建用的临时备份（不入库）
 _tmp_v221_state/
+
+# Sherpa-ONNX 预编译 AAR 由 Gradle 构建时自动从官方 Release 拉取，不提交二进制大文件进 Git
+app/libs/*.aar

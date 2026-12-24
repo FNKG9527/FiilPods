@@ -39,6 +39,7 @@ import moe.chenxy.fiilpods.ui.dialogs.RestartScopeDialog
 import moe.chenxy.fiilpods.ui.dialogs.MelodyImageImportDialog
 import moe.chenxy.fiilpods.ui.dialogs.PodImageConfigDialog
 import moe.chenxy.fiilpods.ui.pages.EarphonesTabPage
+import moe.chenxy.fiilpods.ui.pages.F048DirectTabPage
 import moe.chenxy.fiilpods.ui.pages.HomePage
 import moe.chenxy.fiilpods.ui.pages.SettingsPage
 import moe.chenxy.fiilpods.utils.miuiStrongToast.data.BatteryParams
@@ -228,6 +229,10 @@ internal fun MainTabsScaffold(
                 key = { page -> tabs[page] },
             ) { page ->
                 when (tabs[page]) {
+                    MainTab.DirectF048 -> F048DirectTabPage(
+                        pageBottomContentPadding = pageBottomContentPadding,
+                    )
+
                     MainTab.Module -> ModuleTabPage(
                         xposedService = xposedService,
                         bluetoothServiceResponsive = bluetoothServiceResponsive,

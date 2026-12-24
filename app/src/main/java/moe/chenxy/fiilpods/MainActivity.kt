@@ -25,6 +25,20 @@ class MainActivity : ComponentActivity() {
         val crashExportGate = CrashExportGate()
     }
 
+    private fun requestBlePermissionsIfNeeded() {
+        val needed = buildList {
+            if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                add(android.Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                add(android.Manifest.permission.BLUETOOTH_SCAN)
+            }
+        }
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed.toTypedArray(), 10048)
+        }
+    }
+
     override fun attachBaseContext(newBase: Context) {
         AppLocale.rememberDeviceLocale(newBase)
         AppLocale.apply(newBase, newBase.getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE).getInt("app_language", AppLocale.SYSTEM))
@@ -46,7 +60,13 @@ class MainActivity : ComponentActivity() {
         // 否则「焦点通知」开得再对，NotificationManager.notify() 也会被系统静默丢弃
         // （用户 m27504 Bug 2 的根因之一）。必须在 super.onCreate() 之后、
         // 且 Activity 尚未 STARTED 时注册 launcher，所以放在这里。
-        moe.chenxy.fiilpods.utils.NotifPermission.ensure(this)
+        // 免 Root 模式按需在蓝牙连接弹窗内通过 ActivityResultContracts 请求「附近设备」权限，
+        // 避免与 NotifPermission.ensure(this) 并发弹窗导致 Android 丢弃第二个权限对话框。
+        if (FiilPodsApp.xposedService != null) {
+            moe.chenxy.fiilpods.utils.NotifPermission.ensure(this)
+        } else {
+            requestBlePermissionsIfNeeded()
+        }
 
         setContent {
             val prefs = remember { getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE) }
@@ -56,10 +76,14 @@ class MainActivity : ComponentActivity() {
             val blurBottomBar = remember { mutableStateOf(prefs.getBoolean("blur_bottom_bar", false)) }
             val appLanguage = remember { mutableStateOf(prefs.getInt("app_language", AppLocale.SYSTEM)) }
             val systemDark = isSystemInDarkTheme()
-            val darkMode = when (themeMode.value) {
-                1 -> false
-                2 -> true
-                else -> systemDark
+            val darkMode = if (FiilPodsApp.xposedService == null) {
+                true
+            } else {
+                when (themeMode.value) {
+                    1 -> false
+                    2 -> true
+                    else -> systemDark
+                }
             }
 
             DisposableEffect(darkMode) {
