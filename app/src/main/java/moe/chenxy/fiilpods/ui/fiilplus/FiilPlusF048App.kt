@@ -553,7 +553,7 @@ private fun FiilPlusHomeTab(
                         },
                     )
                     HomeStatusBadge(
-                        glyph = "⚡",
+                        glyph = "MS",
                         label = "低延时模式",
                         active = (state.lowLatency ?: 0) != 0,
                         onClick = {
@@ -656,7 +656,7 @@ private fun HomeStatusBadge(
         ) {
             Text(
                 text = glyph,
-                fontSize = 16.sp,
+                fontSize = if (glyph.length > 1) 12.sp else 16.sp,
                 fontWeight = FontWeight.Bold,
                 color = if (active) FiilColors.Gold else FiilColors.GoldDim,
             )
@@ -875,8 +875,17 @@ private fun FiilPlusVoiceTab(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Text(text = "🎙", fontSize = 36.sp, color = FiilColors.GoldDim)
-                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(FiilColors.SurfaceDark)
+                            .border(1.5.dp, FiilColors.GoldTrack, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(text = "●", fontSize = 22.sp, color = FiilColors.GoldDim)
+                    }
+                    Spacer(Modifier.height(12.dp))
                     Text(text = "没有任何录音文件", fontSize = 14.sp, color = FiilColors.TextWhite)
                     Spacer(Modifier.height(28.dp))
                     Row(
@@ -1381,11 +1390,11 @@ private fun FiilPlusStyleTab(state: F048DirectState) {
                 horizontalArrangement = Arrangement.SpaceAround,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                MediaIconBtn("🔉", "音量-", state.connected) { DirectBleF048Manager.sendMedia("vol_down") }
+                MediaIconBtn("−", "音量-", state.connected) { DirectBleF048Manager.sendMedia("vol_down") }
                 MediaIconBtn("⏮", "上一曲", state.connected) { DirectBleF048Manager.sendMedia("prev") }
                 MediaIconBtn("⏯", "播放/暂停", state.connected, primary = true) { DirectBleF048Manager.sendMedia("play_pause") }
                 MediaIconBtn("⏭", "下一曲", state.connected) { DirectBleF048Manager.sendMedia("next") }
-                MediaIconBtn("🔊", "音量+", state.connected) { DirectBleF048Manager.sendMedia("vol_up") }
+                MediaIconBtn("+", "音量+", state.connected) { DirectBleF048Manager.sendMedia("vol_up") }
             }
         }
     }
