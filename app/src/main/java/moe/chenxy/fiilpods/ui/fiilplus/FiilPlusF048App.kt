@@ -3,7 +3,12 @@ package moe.chenxy.fiilpods.ui.fiilplus
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -2016,6 +2021,33 @@ private fun BleConnectDialog(
 ) {
     val context = LocalContext.current
     var addrInput by remember(state.address) { mutableStateOf(state.address) }
+    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var permDenied by remember { mutableStateOf(DirectBleF048Manager.missingBlePermissions(context).isNotEmpty()) }
+
+    val blePermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        val allGranted = DirectBleF048Manager.missingBlePermissions(context).isEmpty() ||
+            results.values.all { it }
+        permDenied = !allGranted
+        if (allGranted) {
+            pendingAction?.invoke()
+            pendingAction = null
+        } else {
+            Toast.makeText(context, "未授予「附近设备」蓝牙权限，请点击下方按钮前往系统设置开启", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun ensureBlePermThen(action: () -> Unit) {
+        val missing = DirectBleF048Manager.missingBlePermissions(context)
+        if (missing.isEmpty()) {
+            permDenied = false
+            action()
+        } else {
+            pendingAction = action
+            blePermLauncher.launch(missing)
+        }
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         FiilCard(contentPadding = 16.dp) {
@@ -2026,6 +2058,35 @@ private fun BleConnectDialog(
                 fontSize = 11.sp,
                 color = FiilColors.GoldDim,
             )
+            if (permDenied) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(FiilColors.RedGlow)
+                        .border(0.5.dp, FiilColors.Red, RoundedCornerShape(8.dp))
+                        .clickable {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.fromParts("package", context.packageName, null),
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            }
+                        }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "尚未授予「附近设备」权限，点此去系统设置开启 ›",
+                        fontSize = 11.sp,
+                        color = FiilColors.TextWhite,
+                    )
+                }
+            }
             Spacer(Modifier.height(10.dp))
             FiilGoldDivider()
             Spacer(Modifier.height(10.dp))
@@ -2049,8 +2110,11 @@ private fun BleConnectDialog(
                         .background(FiilColors.SurfaceDark)
                         .border(0.5.dp, FiilColors.Gold, RoundedCornerShape(19.dp))
                         .clickable {
-                            if (state.scanning) DirectBleF048Manager.stopScan(context)
-                            else DirectBleF048Manager.startScan(context)
+                            if (state.scanning) {
+                                DirectBleF048Manager.stopScan(context)
+                            } else {
+                                ensureBlePermThen { DirectBleF048Manager.startScan(context) }
+                            }
                         },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -2070,8 +2134,10 @@ private fun BleConnectDialog(
                             if (state.connected) {
                                 DirectBleF048Manager.disconnect()
                             } else if (addrInput.isNotBlank()) {
-                                DirectBleF048Manager.connect(context, addrInput)
-                                onDismiss()
+                                ensureBlePermThen {
+                                    DirectBleF048Manager.connect(context, addrInput)
+                                    onDismiss()
+                                }
                             } else {
                                 Toast.makeText(context, "请先扫描或输入地址", Toast.LENGTH_SHORT).show()
                             }
@@ -2105,8 +2171,10 @@ private fun BleConnectDialog(
                                 )
                                 .clickable {
                                     addrInput = dev.address
-                                    DirectBleF048Manager.connect(context, dev.address)
-                                    onDismiss()
+                                    ensureBlePermThen {
+                                        DirectBleF048Manager.connect(context, dev.address)
+                                        onDismiss()
+                                    }
                                 }
                                 .padding(10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,

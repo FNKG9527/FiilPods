@@ -190,11 +190,29 @@ object DirectBleF048Manager {
     }
 
     // ------------------------------------------------------------------------
-    // BLE 扫描与连接
+    // BLE 权限检查、扫描与连接
     // ------------------------------------------------------------------------
+
+    fun hasBleConnectPermission(context: Context): Boolean =
+        context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    fun hasBleScanPermission(context: Context): Boolean =
+        context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    fun missingBlePermissions(context: Context): Array<String> = buildList {
+        if (!hasBleConnectPermission(context)) add(android.Manifest.permission.BLUETOOTH_CONNECT)
+        if (!hasBleScanPermission(context)) add(android.Manifest.permission.BLUETOOTH_SCAN)
+    }.toTypedArray()
 
     fun startScan(context: Context) {
         init(context)
+        if (!hasBleScanPermission(context) || !hasBleConnectPermission(context)) {
+            _state.update { it.copy(scanning = false, statusText = "缺少「附近设备」蓝牙权限，请授权后重试") }
+            logLine("扫描被拦截：缺少 BLUETOOTH_SCAN / BLUETOOTH_CONNECT 权限")
+            return
+        }
         val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         val adapter = bm?.adapter
         val scanner = adapter?.bluetoothLeScanner
@@ -266,6 +284,11 @@ object DirectBleF048Manager {
 
     fun connect(context: Context, rawAddress: String) {
         init(context)
+        if (!hasBleConnectPermission(context)) {
+            _state.update { it.copy(connecting = false, connected = false, statusText = "缺少「附近设备」蓝牙连接权限，请授权后重试") }
+            logLine("连接被拦截：缺少 BLUETOOTH_CONNECT 权限")
+            return
+        }
         stopScan(context)
         val cleaned = rawAddress.uppercase(Locale.US).filter { it in '0'..'9' || it in 'A'..'F' }
         if (cleaned.length != 12) {
@@ -290,7 +313,17 @@ object DirectBleF048Manager {
         _state.update { it.copy(connecting = true, connected = false, address = addr, statusText = "正在直连 $addr …") }
         logLine("连接 $addr …")
 
-        gatt = device.connectGatt(context.applicationContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        gatt = try {
+            device.connectGatt(context.applicationContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        } catch (se: SecurityException) {
+            _state.update { it.copy(connecting = false, connected = false, statusText = "蓝牙连接权限被系统拒绝，请在系统设置中开启「附近设备」权限") }
+            logLine("connectGatt SecurityException: ${se.message}")
+            null
+        } catch (e: Throwable) {
+            _state.update { it.copy(connecting = false, connected = false, statusText = "连接异常：${e.message}") }
+            logLine("connectGatt 异常: ${e.message}")
+            null
+        }
     }
 
     fun disconnect() {

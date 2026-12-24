@@ -60,8 +60,13 @@ class MainActivity : ComponentActivity() {
         // 否则「焦点通知」开得再对，NotificationManager.notify() 也会被系统静默丢弃
         // （用户 m27504 Bug 2 的根因之一）。必须在 super.onCreate() 之后、
         // 且 Activity 尚未 STARTED 时注册 launcher，所以放在这里。
-        moe.chenxy.fiilpods.utils.NotifPermission.ensure(this)
-        requestBlePermissionsIfNeeded()
+        // 免 Root 模式按需在蓝牙连接弹窗内通过 ActivityResultContracts 请求「附近设备」权限，
+        // 避免与 NotifPermission.ensure(this) 并发弹窗导致 Android 丢弃第二个权限对话框。
+        if (FiilPodsApp.xposedService != null) {
+            moe.chenxy.fiilpods.utils.NotifPermission.ensure(this)
+        } else {
+            requestBlePermissionsIfNeeded()
+        }
 
         setContent {
             val prefs = remember { getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE) }
