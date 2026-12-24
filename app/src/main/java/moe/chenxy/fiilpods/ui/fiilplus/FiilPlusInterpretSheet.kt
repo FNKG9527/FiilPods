@@ -1,6 +1,9 @@
 package moe.chenxy.fiilpods.ui.fiilplus
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.media.projection.MediaProjectionManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -51,7 +54,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import moe.chenxy.fiilpods.f048.InterpretEngine
+import moe.chenxy.fiilpods.f048.InterpretInputSource
 import moe.chenxy.fiilpods.f048.LangPair
+import moe.chenxy.fiilpods.f048.PlaybackCaptureService
 import moe.chenxy.fiilpods.f048.SimultaneousInterpreter
 import top.yukonga.miuix.kmp.basic.Text
 
@@ -74,9 +79,25 @@ fun FiilPlusInterpretScreen(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            SimultaneousInterpreter.start(context)
+            if (state.inputSource == InterpretInputSource.PLAYBACK_AUDIO) {
+                val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                Toast.makeText(context, "请在系统弹窗点击「立即开始」授权捕获播放声音", Toast.LENGTH_SHORT).show()
+                // 交给下方 projectionLauncher，先由按钮统一触发
+            } else {
+                SimultaneousInterpreter.start(context)
+            }
         } else {
             Toast.makeText(context, "未授予麦克风权限，无法启动语音同声传译", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    val projectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK && res.data != null) {
+            PlaybackCaptureService.start(context, res.resultCode, res.data!!)
+        } else {
+            Toast.makeText(context, "已取消系统音频捕获授权", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -92,7 +113,9 @@ fun FiilPlusInterpretScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            if (SimultaneousInterpreter.state.value.running) {
+            // 手机内录模式（如看 YouTube）允许切到后台继续同传；仅麦克风模式在离页时自动停止
+            val cur = SimultaneousInterpreter.state.value
+            if (cur.running && cur.inputSource != InterpretInputSource.PLAYBACK_AUDIO) {
                 SimultaneousInterpreter.stop()
             }
         }
@@ -163,6 +186,16 @@ fun FiilPlusInterpretScreen(
         ) {
             // ── 引擎与语种控制卡 ────────────────────────────────────────────────
             FiilCard(contentPadding = 12.dp) {
+                FiilSegmentedPill(
+                    options = listOf("麦克风（面对面）", "手机声音（YouTube等）"),
+                    selectedIndex = if (state.inputSource == InterpretInputSource.MICROPHONE) 0 else 1,
+                    onSelect = { idx ->
+                        SimultaneousInterpreter.setInputSource(
+                            if (idx == 0) InterpretInputSource.MICROPHONE else InterpretInputSource.PLAYBACK_AUDIO,
+                        )
+                    },
+                )
+                Spacer(Modifier.height(8.dp))
                 FiilSegmentedPill(
                     options = listOf("纯离线同传 (ML Kit)", "Gemini Live 在线"),
                     selectedIndex = if (state.engine == InterpretEngine.OFFLINE_MLKIT) 0 else 1,
@@ -477,10 +510,13 @@ fun FiilPlusInterpretScreen(
                     .clickable {
                         if (state.running) {
                             SimultaneousInterpreter.stop()
-                        } else if (SimultaneousInterpreter.hasAudioPermission(context)) {
-                            SimultaneousInterpreter.start(context)
-                        } else {
+                        } else if (!SimultaneousInterpreter.hasAudioPermission(context)) {
                             micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else if (state.inputSource == InterpretInputSource.PLAYBACK_AUDIO) {
+                            val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                            projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                        } else {
+                            SimultaneousInterpreter.start(context)
                         }
                     }
                     .padding(horizontal = 32.dp),

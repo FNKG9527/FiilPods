@@ -1,3 +1,5 @@
+import java.net.URI
+
 plugins {
     alias(libs.plugins.agp.app)
     alias(libs.plugins.lsplugin.resopt)
@@ -78,8 +80,8 @@ android {
         //   ④ 设置页注入卡与模块详情页文案口径统一（读取中 / 已启用 / 未回报授权位 / 未解锁）。
         //   随后两轮代码审查只修「加了没生效」与「加了有 bug」，不加功能：
         //   死分支、去重吞广播、乐观更新回不来、注册/发广播未兜异常等共 16 处。
-        versionCode = 24
-        versionName = "4.2.3-f048"
+        versionCode = 25
+        versionName = "4.3.0-f048"
         buildConfigField("long", "BUILD_TIMESTAMP", System.currentTimeMillis().toString())
     }
 
@@ -158,9 +160,20 @@ dependencies {
     // HyperOS 焦点通知（超级岛）API —— 从 OppoPods 移植的 FocusIslandUtil 依赖它
     implementation(libs.focus.api)
 
-    // 同声传译双引擎：OkHttp (Gemini Multimodal Live WebSocket) + Google ML Kit 端侧离线翻译
+    // 同声传译双引擎：OkHttp (Gemini Multimodal Live WebSocket) + Google ML Kit 端侧离线翻译 + Sherpa-ONNX 端侧流式离线语音识别
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.mlkit:translate:17.0.3")
+    implementation(files("libs/sherpa-onnx-2.0.4.aar"))
 
     testImplementation(libs.junit)
+}
+
+val sherpaOnnxAar = file("libs/sherpa-onnx-2.0.4.aar")
+if (!sherpaOnnxAar.exists()) {
+    sherpaOnnxAar.parentFile.mkdirs()
+    val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar"
+    logger.lifecycle("Downloading Sherpa-ONNX Android AAR from $url ...")
+    URI(url).toURL().openStream().use { input ->
+        sherpaOnnxAar.outputStream().use { output -> input.copyTo(output) }
+    }
 }

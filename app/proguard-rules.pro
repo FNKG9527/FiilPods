@@ -55,3 +55,7 @@
 -dontwarn com.google.android.gms.**
 -dontwarn okhttp3.**
 -dontwarn okio.**
+
+# ===== Sherpa-ONNX JNI 端侧流式离线语音识别 =====
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-dontwarn com.k2fsa.sherpa.onnx.**

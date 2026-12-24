@@ -5,13 +5,16 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.projection.MediaProjection
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -25,6 +28,13 @@ import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
+import com.k2fsa.sherpa.onnx.EndpointConfig
+import com.k2fsa.sherpa.onnx.EndpointRule
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,6 +44,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetSocketAddress
@@ -50,6 +61,11 @@ import java.util.concurrent.atomic.AtomicLong
 enum class InterpretEngine(val label: String, val desc: String) {
     OFFLINE_MLKIT("纯离线同传", "本地语音识别 + ML Kit 离线翻译 + 系统离线语音播报"),
     ONLINE_GEMINI_LIVE("Gemini Live 在线", "WebSocket 双向语音流低延迟直译，支持中英自然口语"),
+}
+
+enum class InterpretInputSource(val label: String) {
+    MICROPHONE("麦克风（面对面）"),
+    PLAYBACK_AUDIO("手机声音（YouTube等）"),
 }
 
 enum class LangPair(
@@ -80,6 +96,7 @@ data class InterpretEntry(
 data class InterpretState(
     val running: Boolean = false,
     val engine: InterpretEngine = InterpretEngine.OFFLINE_MLKIT,
+    val inputSource: InterpretInputSource = InterpretInputSource.MICROPHONE,
     val langPair: LangPair = LangPair.EN_TO_ZH,
     val statusText: String = "就绪 · 选择语言与引擎后点击开始同声传译",
     val partialSource: String = "",
@@ -110,7 +127,8 @@ object SimultaneousInterpreter {
     private val isTtsSpeaking = AtomicBoolean(false)
     private val ttsEndGuardUntilMs = AtomicLong(0L)
 
-    // Offline engine components
+    // Offline engine components (Sherpa-ONNX 本地流式离线 ASR + ML Kit 离线翻译 + Android 离线 TTS)
+    @Volatile private var sherpaRecognizer: OnlineRecognizer? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var usingOnDeviceRecognizer = false
     private var preferOfflineAsr = true
@@ -118,14 +136,18 @@ object SimultaneousInterpreter {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var appCtx: Context? = null
+    private var offlinePipeWrite: android.os.ParcelFileDescriptor.AutoCloseOutputStream? = null
+    private var offlinePipeRead: android.os.ParcelFileDescriptor? = null
 
     // Online Gemini Live engine components
     private var okHttpClient: OkHttpClient? = null
     private var webSocket: WebSocket? = null
     private var audioRecord: AudioRecord? = null
+    private var activeProjection: MediaProjection? = null
     private var aec: AcousticEchoCanceler? = null
     private var audioTrack: AudioTrack? = null
     private var recordThread: Thread? = null
+    private val liveSetupDone = AtomicBoolean(false)
     private val liveSrcBuf = StringBuilder()
     private val liveDstBuf = StringBuilder()
 
@@ -136,6 +158,42 @@ object SimultaneousInterpreter {
     fun setEngine(engine: InterpretEngine) {
         if (_state.value.running) stop()
         _state.update { it.copy(engine = engine, statusText = "已切换至：${engine.label}") }
+    }
+
+    fun setInputSource(source: InterpretInputSource) {
+        if (_state.value.running) stop()
+        _state.update {
+            it.copy(
+                inputSource = source,
+                statusText = if (source == InterpretInputSource.PLAYBACK_AUDIO) {
+                    "音源：手机播放声音（YouTube/媒体内录，支持纯离线 ML Kit 与 Gemini Live）"
+                } else {
+                    "音源：麦克风（面对面同传）"
+                },
+            )
+        }
+    }
+
+    fun reportExternalError(msg: String) {
+        _state.update { it.copy(running = false, statusText = msg) }
+    }
+
+    fun startWithPlaybackCapture(context: Context, projection: MediaProjection) {
+        appCtx = context.applicationContext
+        val selectedEngine = _state.value.engine
+        stop(stopService = false)
+        activeProjection = projection
+        isActive.set(true)
+        _state.update {
+            it.copy(
+                engine = selectedEngine,
+                inputSource = InterpretInputSource.PLAYBACK_AUDIO,
+            )
+        }
+        when (selectedEngine) {
+            InterpretEngine.OFFLINE_MLKIT -> startOfflineEngine(context.applicationContext)
+            InterpretEngine.ONLINE_GEMINI_LIVE -> startGeminiLiveEngine(context.applicationContext)
+        }
     }
 
     fun setLangPair(pair: LangPair) {
@@ -232,7 +290,7 @@ object SimultaneousInterpreter {
         }
     }
 
-    fun stop() {
+    fun stop(stopService: Boolean = true) {
         isActive.set(false)
         isTtsSpeaking.set(false)
         mainHandler.removeCallbacksAndMessages(null)
@@ -244,8 +302,10 @@ object SimultaneousInterpreter {
         runCatching { tts?.stop() }
         runCatching { translator?.close() }
         translator = null
+        closeOfflinePipe()
 
         // Stop Gemini Live
+        liveSetupDone.set(false)
         runCatching { webSocket?.close(1000, "stopped") }
         webSocket = null
         runCatching { recordThread?.interrupt() }
@@ -258,11 +318,16 @@ object SimultaneousInterpreter {
         runCatching { audioTrack?.stop() }
         runCatching { audioTrack?.release() }
         audioTrack = null
+        activeProjection = null
+        if (stopService) {
+            appCtx?.let { PlaybackCaptureService.stop(it) }
+        }
 
         _state.update {
             it.copy(
                 running = false,
                 speakingNow = false,
+                micLevel = 0f,
                 partialSource = "",
                 partialTarget = "",
                 statusText = "已停止同声传译",
@@ -334,8 +399,17 @@ object SimultaneousInterpreter {
         client.downloadModelIfNeeded(DownloadConditions.Builder().build())
             .addOnSuccessListener {
                 if (!isActive.get()) return@addOnSuccessListener
-                _state.update { it.copy(statusText = "纯离线同传监听中（${pair.label} · 开放式耳机防回声已启用）") }
-                mainHandler.post { launchSpeechRecognizerLoop(ctx) }
+                val modelDir = java.io.File(ctx.getExternalFilesDir(null), "sherpa_model")
+                val enc = java.io.File(modelDir, "encoder.int8.onnx")
+                val dec = java.io.File(modelDir, "decoder.onnx")
+                val joi = java.io.File(modelDir, "joiner.int8.onnx")
+                val tok = java.io.File(modelDir, "tokens.txt")
+                if (enc.exists() && dec.exists() && joi.exists() && tok.exists()) {
+                    startSherpaOnnxOfflineLoop(ctx, enc.absolutePath, dec.absolutePath, joi.absolutePath, tok.absolutePath)
+                } else {
+                    _state.update { it.copy(statusText = "未检测到 Sherpa-ONNX 离线模型，回退系统语音识别（${pair.label}）…") }
+                    mainHandler.post { launchSpeechRecognizerLoop(ctx) }
+                }
             }
             .addOnFailureListener { e ->
                 if (!isActive.get()) return@addOnFailureListener
@@ -347,6 +421,187 @@ object SimultaneousInterpreter {
                 }
                 isActive.set(false)
             }
+    }
+
+    /**
+     * 真·100% 离线流式语音识别引擎（Sherpa-ONNX 2026 中英双语 480ms Zipformer + 内置标点）：
+     * 彻底摆脱小米云端语音服务，直接吃 AudioRecord（麦克风）或 AudioPlaybackCapture（YouTube 内录）的 16kHz PCM 流，
+     * 毫秒级流式出字 -> ML Kit 本地离线翻译 -> Android 离线 TTS 播报！
+     */
+    @SuppressLint("MissingPermission")
+    private fun startSherpaOnnxOfflineLoop(
+        ctx: Context,
+        encoderPath: String,
+        decoderPath: String,
+        joinerPath: String,
+        tokensPath: String,
+    ) {
+        val pair = _state.value.langPair
+        val proj = activeProjection
+        val isPlaybackMode = _state.value.inputSource == InterpretInputSource.PLAYBACK_AUDIO && proj != null
+        _state.update {
+            it.copy(
+                statusText = if (sherpaRecognizer == null) {
+                    "正在加载 Sherpa-ONNX 本地离线模型（首次约 2 秒）…"
+                } else {
+                    "Sherpa-ONNX 纯离线监听中（${pair.label} · ${if (isPlaybackMode) "YouTube内录" else "麦克风"}）"
+                },
+            )
+        }
+
+        recordThread = Thread {
+            try {
+                val recognizer = sherpaRecognizer ?: run {
+                    val cfg = OnlineRecognizerConfig(
+                        featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+                        modelConfig = OnlineModelConfig(
+                            transducer = OnlineTransducerModelConfig(
+                                encoder = encoderPath,
+                                decoder = decoderPath,
+                                joiner = joinerPath,
+                            ),
+                            tokens = tokensPath,
+                            numThreads = 4,
+                            debug = false,
+                            provider = "cpu",
+                        ),
+                        enableEndpoint = true,
+                        endpointConfig = EndpointConfig(
+                            rule1 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 2.2f, minUtteranceLength = 0f),
+                            rule2 = EndpointRule(mustContainNonSilence = true, minTrailingSilence = 0.65f, minUtteranceLength = 0f),
+                            rule3 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 0f, minUtteranceLength = 8.0f),
+                        ),
+                        decodingMethod = "greedy_search",
+                    )
+                    OnlineRecognizer(assetManager = null, config = cfg).also { sherpaRecognizer = it }
+                }
+
+                if (!isActive.get()) return@Thread
+
+                val sampleRate = 16000
+                val chunkSamples = 1600 // 100ms
+                val chunkBytes = chunkSamples * 2
+                val minBuf = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                ).coerceAtLeast(chunkBytes * 2)
+
+                val rec = if (isPlaybackMode && proj != null) {
+                    val captureConfig = AudioPlaybackCaptureConfiguration.Builder(proj)
+                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                        .excludeUid(Process.myUid())
+                        .build()
+                    AudioRecord.Builder()
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                                .build(),
+                        )
+                        .setBufferSizeInBytes(minBuf)
+                        .setAudioPlaybackCaptureConfig(captureConfig)
+                        .build()
+                } else {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf,
+                    )
+                }
+                audioRecord = rec
+                if (!isPlaybackMode && AcousticEchoCanceler.isAvailable()) {
+                    runCatching { aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } }
+                }
+                rec.startRecording()
+
+                _state.update {
+                    it.copy(
+                        statusText = "Sherpa-ONNX 真·纯离线同传中（${pair.label} · ${if (isPlaybackMode) "YouTube内录全双工" else "麦克风"}）",
+                    )
+                }
+
+                val stream = recognizer.createStream()
+                val buf = ByteArray(chunkBytes)
+                val floats = FloatArray(chunkSamples)
+                var lastPartial = ""
+
+                try {
+                    while (isActive.get() && !Thread.currentThread().isInterrupted) {
+                        val n = rec.read(buf, 0, buf.size)
+                        if (n <= 0) continue
+                        val samples = n / 2
+                        var sumSq = 0.0
+                        for (i in 0 until samples) {
+                            val lo = buf[i * 2].toInt() and 0xFF
+                            val hi = buf[i * 2 + 1].toInt()
+                            val v = ((hi shl 8) or lo) / 32768.0f
+                            floats[i] = v
+                            sumSq += (v * v).toDouble()
+                        }
+                        val rms = kotlin.math.sqrt(sumSq / samples.coerceAtLeast(1)).toFloat()
+                        _state.update { it.copy(micLevel = (rms * 5f).coerceIn(0f, 1f)) }
+
+                        // 仅麦克风模式启用半双工防回声门控；YouTube 内录模式已在混音层 excludeUid(myUid)，全双工不中断！
+                        if (!isPlaybackMode && _state.value.antiEchoGate &&
+                            (isTtsSpeaking.get() || System.currentTimeMillis() < ttsEndGuardUntilMs.get())
+                        ) {
+                            continue
+                        }
+
+                        val slice = if (samples == floats.size) floats else floats.copyOf(samples)
+                        stream.acceptWaveform(slice, sampleRate)
+                        while (recognizer.isReady(stream)) {
+                            recognizer.decode(stream)
+                        }
+                        val text = recognizer.getResult(stream).text.trim()
+                        val isEnd = recognizer.isEndpoint(stream)
+                        val hasSentenceBreak = text.length >= 24 &&
+                            (text.endsWith(".") || text.endsWith("?") || text.endsWith("!") ||
+                                text.endsWith("。") || text.endsWith("？") || text.endsWith("！"))
+
+                        if ((isEnd || hasSentenceBreak) && text.isNotBlank()) {
+                            lastPartial = ""
+                            recognizer.reset(stream)
+                            val finalSrc = text
+                            _state.update { it.copy(partialSource = finalSrc, partialTarget = "离线翻译中…") }
+                            val curPair = _state.value.langPair
+                            translator?.translate(finalSrc)
+                                ?.addOnSuccessListener { translated ->
+                                    appendEntry(finalSrc, translated, "Sherpa离线")
+                                    _state.update { it.copy(partialSource = "", partialTarget = "") }
+                                    if (_state.value.ttsEnabled) {
+                                        speakOfflineTts(translated, curPair.dstLocale)
+                                    }
+                                }
+                                ?.addOnFailureListener {
+                                    _state.update { it.copy(partialSource = "", partialTarget = "") }
+                                }
+                        } else if (text.isNotBlank() && text != lastPartial) {
+                            lastPartial = text
+                            _state.update { it.copy(partialSource = text) }
+                        }
+                    }
+                } finally {
+                    runCatching { stream.release() }
+                }
+            } catch (e: Throwable) {
+                android.util.Log.e("SherpaAsr", "Sherpa-ONNX failed: ${e.message}", e)
+                if (isActive.get()) {
+                    _state.update { it.copy(running = false, statusText = "Sherpa-ONNX 运行异常：${e.message}") }
+                    stop()
+                }
+            }
+        }.apply {
+            name = "SherpaOnnxAsrLoop"
+            isDaemon = true
+            start()
+        }
     }
 
     private fun ensureTts(ctx: Context) {
@@ -364,8 +619,9 @@ object SimultaneousInterpreter {
                         isTtsSpeaking.set(false)
                         ttsEndGuardUntilMs.set(System.currentTimeMillis() + 350L)
                         _state.update { it.copy(speakingNow = false) }
-                        // 播报结束后自动恢复离线语音监听（半双工防回声闭环）
-                        if (isActive.get() && _state.value.engine == InterpretEngine.OFFLINE_MLKIT) {
+                        // 麦克风模式：播报结束后自动恢复离线语音监听（半双工防回声闭环）
+                        val isPlaybackMode = _state.value.inputSource == InterpretInputSource.PLAYBACK_AUDIO && activeProjection != null
+                        if (!isPlaybackMode && isActive.get() && _state.value.engine == InterpretEngine.OFFLINE_MLKIT) {
                             appCtx?.let { c -> mainHandler.postDelayed({ startListeningOnce(c) }, 350L) }
                         }
                     }
@@ -386,10 +642,19 @@ object SimultaneousInterpreter {
     private fun speakOfflineTts(text: String, locale: Locale) {
         if (!ttsReady || text.isBlank()) return
         val engine = tts ?: return
+        val isPlaybackMode = _state.value.inputSource == InterpretInputSource.PLAYBACK_AUDIO && activeProjection != null
         runCatching {
             engine.language = locale
-            if (_state.value.antiEchoGate) {
-                // 半双工防回声：播报译文期间先暂停麦克风识别，防止开放式耳机外泄声音自激
+            if (isPlaybackMode) {
+                // 内录模式用 USAGE_ASSISTANT，与 excludeUid(myUid) 配合实现全双工不中断内录识别
+                engine.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
+            } else if (_state.value.antiEchoGate) {
+                // 麦克风模式半双工防回声：播报译文期间先暂停麦克风识别，防止开放式耳机外泄声音自激
                 mainHandler.post { runCatching { speechRecognizer?.cancel() } }
             }
             engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "fiil_tts_${System.currentTimeMillis()}")
@@ -467,8 +732,12 @@ object SimultaneousInterpreter {
                         ?.addOnSuccessListener { translated ->
                             appendEntry(text, translated, "离线MLKit")
                             _state.update { it.copy(partialSource = "", partialTarget = "") }
+                            val isPlaybackMode = _state.value.inputSource == InterpretInputSource.PLAYBACK_AUDIO && activeProjection != null
                             if (_state.value.ttsEnabled) {
                                 speakOfflineTts(translated, pair.dstLocale)
+                                if (isPlaybackMode && isActive.get()) {
+                                    mainHandler.postDelayed({ startListeningOnce(ctx) }, 180L)
+                                }
                             } else if (isActive.get()) {
                                 mainHandler.postDelayed({ startListeningOnce(ctx) }, 180L)
                             }
@@ -517,8 +786,86 @@ object SimultaneousInterpreter {
         startListeningOnce(ctx)
     }
 
+    private fun closeOfflinePipe() {
+        runCatching { offlinePipeWrite?.close() }
+        offlinePipeWrite = null
+        runCatching { offlinePipeRead?.close() }
+        offlinePipeRead = null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startOfflinePlaybackPump(proj: MediaProjection) {
+        runCatching { recordThread?.interrupt() }
+        runCatching { audioRecord?.stop() }
+        runCatching { audioRecord?.release() }
+        audioRecord = null
+        closeOfflinePipe()
+
+        val sampleRate = 16000
+        val chunkBytes = 3200
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(chunkBytes * 2)
+
+        val pipe = android.os.ParcelFileDescriptor.createPipe()
+        offlinePipeRead = pipe[0]
+        val writeOut = android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+        offlinePipeWrite = writeOut
+
+        val captureConfig = AudioPlaybackCaptureConfiguration.Builder(proj)
+            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+            .excludeUid(Process.myUid())
+            .build()
+        val rec = AudioRecord.Builder()
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build(),
+            )
+            .setBufferSizeInBytes(minBuf)
+            .setAudioPlaybackCaptureConfig(captureConfig)
+            .build()
+        audioRecord = rec
+        rec.startRecording()
+
+        recordThread = Thread {
+            val buf = ByteArray(chunkBytes)
+            try {
+                while (isActive.get() && !Thread.currentThread().isInterrupted) {
+                    val n = rec.read(buf, 0, buf.size)
+                    if (n <= 0) continue
+                    var sumSq = 0.0
+                    val samples = n / 2
+                    for (i in 0 until samples) {
+                        val lo = buf[i * 2].toInt() and 0xFF
+                        val hi = buf[i * 2 + 1].toInt()
+                        val s = ((hi shl 8) or lo).toDouble() / 32768.0
+                        sumSq += s * s
+                    }
+                    val rms = kotlin.math.sqrt(sumSq / samples.coerceAtLeast(1)).toFloat()
+                    _state.update { it.copy(micLevel = (rms * 5f).coerceIn(0f, 1f)) }
+                    writeOut.write(buf, 0, n)
+                    writeOut.flush()
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply {
+            name = "OfflinePlaybackPump"
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun startListeningOnce(ctx: Context) {
-        if (!isActive.get() || isTtsSpeaking.get()) return
+        if (!isActive.get()) return
+        val isPlaybackMode = _state.value.inputSource == InterpretInputSource.PLAYBACK_AUDIO && activeProjection != null
+        if (!isPlaybackMode && isTtsSpeaking.get()) return
         val sr = speechRecognizer ?: return
         val pair = _state.value.langPair
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -529,6 +876,20 @@ object SimultaneousInterpreter {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            if (isPlaybackMode && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                val proj = activeProjection
+                if (proj != null) {
+                    runCatching { startOfflinePlaybackPump(proj) }.onFailure { e ->
+                        _state.update { it.copy(statusText = "离线内录管线启动失败：${e.message}") }
+                    }
+                    offlinePipeRead?.let { pfd ->
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pfd)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+                    }
+                }
+            }
         }
         runCatching { sr.startListening(intent) }.onFailure { e ->
             _state.update { it.copy(statusText = "启动语音识别失败：${e.message}") }
@@ -579,6 +940,8 @@ object SimultaneousInterpreter {
         okHttpClient = client
 
         // 初始化 24kHz 单声道 AudioTrack 播放 Gemini Live 译文语音
+        // 内录模式下用 USAGE_ASSISTANT + excludeUid(myUid)，在系统混音层彻底隔离译文与 YouTube 原声，实现真正全双工零回声！
+        val isPlaybackMode = _state.value.inputSource == InterpretInputSource.PLAYBACK_AUDIO && activeProjection != null
         val minOut = AudioTrack.getMinBufferSize(
             24000,
             AudioFormat.CHANNEL_OUT_MONO,
@@ -587,7 +950,7 @@ object SimultaneousInterpreter {
         audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setUsage(if (isPlaybackMode) AudioAttributes.USAGE_ASSISTANT else AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build(),
             )
@@ -603,9 +966,11 @@ object SimultaneousInterpreter {
             .build()
             .apply { play() }
 
+        liveSetupDone.set(false)
         val req = Request.Builder().url(wsUrl).build()
         webSocket = client.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(ws: WebSocket, response: Response) {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                android.util.Log.d("GeminiLive", "WS onOpen HTTP=${response.code}")
                 val setup = JSONObject().put(
                     "setup",
                     JSONObject()
@@ -634,27 +999,44 @@ object SimultaneousInterpreter {
                             ),
                         ),
                 )
-                ws.send(setup.toString())
-                _state.update { it.copy(statusText = "Gemini Live 已连接（${pair.label} · 实时语音流）") }
-                startLiveMicCapture(ws)
+                webSocket.send(setup.toString())
+                _state.update { it.copy(statusText = "Gemini Live 已握手，等待服务端就绪…") }
             }
 
-            override fun onMessage(ws: WebSocket, text: String) {
-                handleGeminiLiveMessage(text)
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleGeminiLiveMessage(webSocket, text)
             }
 
-            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                // Gemini Live API 所有下行 JSON 均封装在 Binary Frame 中，必须解码 UTF-8！
+                handleGeminiLiveMessage(webSocket, bytes.utf8())
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                android.util.Log.w("GeminiLive", "WS onClosing code=$code reason=$reason")
+                if (isActive.get()) {
+                    _state.update { it.copy(statusText = "Gemini Live 服务端关闭 ($code: $reason)") }
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                android.util.Log.e("GeminiLive", "WS onFailure: ${t.message} http=${response?.code}", t)
                 if (!isActive.get()) return
+                val detail = buildString {
+                    append(t.message ?: t.javaClass.simpleName)
+                    if (response != null) append(" [HTTP ${response.code}]")
+                }
                 _state.update {
                     it.copy(
                         running = false,
-                        statusText = "Gemini Live 连接失败：${t.message}（请检查 API Key、网络或代理）",
+                        statusText = "Gemini Live 连接失败：$detail（请检查 API Key、网络或代理）",
                     )
                 }
                 stop()
             }
 
-            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                android.util.Log.d("GeminiLive", "WS onClosed code=$code reason=$reason")
                 if (isActive.get()) {
                     _state.update { it.copy(running = false, statusText = "Gemini Live 已断开 ($code $reason)") }
                     stop()
@@ -673,15 +1055,44 @@ object SimultaneousInterpreter {
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(chunkBytes * 2)
 
-        val rec = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf,
-        )
+        val proj = activeProjection
+        val isPlaybackMode = _state.value.inputSource == InterpretInputSource.PLAYBACK_AUDIO && proj != null
+        val rec = try {
+            if (isPlaybackMode && proj != null) {
+                val captureConfig = AudioPlaybackCaptureConfiguration.Builder(proj)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .excludeUid(Process.myUid())
+                    .build()
+                AudioRecord.Builder()
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(minBuf)
+                    .setAudioPlaybackCaptureConfig(captureConfig)
+                    .build()
+            } else {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf,
+                )
+            }
+        } catch (e: Throwable) {
+            android.util.Log.e("GeminiLive", "AudioRecord build failed: ${e.message}", e)
+            _state.update { it.copy(running = false, statusText = "启动音频采集失败：${e.message}") }
+            stop()
+            return
+        }
         audioRecord = rec
-        if (AcousticEchoCanceler.isAvailable()) {
+        if (!isPlaybackMode && AcousticEchoCanceler.isAvailable()) {
             runCatching {
                 aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
             }
@@ -704,8 +1115,8 @@ object SimultaneousInterpreter {
                 }
                 val rms = kotlin.math.sqrt(sumSq / samples.coerceAtLeast(1)).toFloat()
                 _state.update { it.copy(micLevel = (rms * 5f).coerceIn(0f, 1f)) }
-                // 开放式耳机防回声半双工门控：正在播放译文语音期间跳过上行麦克风帧
-                if (_state.value.antiEchoGate && System.currentTimeMillis() < ttsEndGuardUntilMs.get()) {
+                // 仅在麦克风模式下启用半双工防回声门控；内录模式已在系统混音层 excludeUid(myUid)，可全双工边播边抓！
+                if (!isPlaybackMode && _state.value.antiEchoGate && System.currentTimeMillis() < ttsEndGuardUntilMs.get()) {
                     continue
                 }
                 val slice = if (n == buf.size) buf else buf.copyOf(n)
@@ -729,11 +1140,20 @@ object SimultaneousInterpreter {
         }
     }
 
-    private fun handleGeminiLiveMessage(raw: String) {
+    private fun handleGeminiLiveMessage(ws: WebSocket, raw: String) {
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
         obj.optJSONObject("error")?.let { err ->
             val msg = err.optString("message", err.toString())
+            android.util.Log.e("GeminiLive", "Server error: $msg")
             _state.update { it.copy(statusText = "Gemini Live 返回错误：$msg") }
+            return
+        }
+        if (obj.has("setupComplete")) {
+            if (liveSetupDone.compareAndSet(false, true)) {
+                android.util.Log.d("GeminiLive", "setupComplete received, starting mic capture")
+                _state.update { it.copy(statusText = "Gemini Live 已就绪（${it.langPair.label}）请直接说话…") }
+                startLiveMicCapture(ws)
+            }
             return
         }
         val sc = obj.optJSONObject("serverContent") ?: return

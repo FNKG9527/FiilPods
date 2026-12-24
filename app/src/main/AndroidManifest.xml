@@ -15,6 +15,7 @@
     <!-- 部分 ROM 上焦点通知（MIUI 强提示）还会检查 FOREGROUND_SERVICE，
          这里一并声明，避免被 NotificationManager 的服务白名单拦下。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
     <queries>
@@ -40,6 +41,11 @@
         android:usesCleartextTraffic="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.FiilPods">
+
+        <service
+            android:name="moe.chenxy.fiilpods.f048.PlaybackCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
 
         <activity-alias
             android:name=".LauncherActivity"
