@@ -84,6 +84,7 @@ object DirectBleF048Manager {
     private const val PREFS_NAME = "f048_direct_prefs"
     private const val KEY_LAST_ADDR = "last_ble_addr"
 
+    private val UUID_FIIL_SPP = UUID.fromString("d52b47bc-2dea-42c4-b26d-20252fceeeb3")
     private val UUID_SERVICE = UUID.fromString("0000fdb3-0000-1000-8000-00805f9b34fb")
     private val UUID_WRITE = UUID.fromString("0000ff17-0000-1000-8000-00805f9b34fb")
     private val UUID_NOTIFY = UUID.fromString("0000ff18-0000-1000-8000-00805f9b34fb")
@@ -100,6 +101,10 @@ object DirectBleF048Manager {
     @Volatile private var appCtx: Context? = null
     @Volatile private var gatt: BluetoothGatt? = null
     @Volatile private var writeChar: BluetoothGattCharacteristic? = null
+    @Volatile private var rfcommSocket: android.bluetooth.BluetoothSocket? = null
+    @Volatile private var rfcommOut: java.io.OutputStream? = null
+    @Volatile private var rfcommReadThread: Thread? = null
+    @Volatile private var connectToken: Long = 0L
 
     private var mateSeq = 0
     private var f048MsgId = 0
@@ -221,10 +226,9 @@ object DirectBleF048Manager {
             val name = nameRaw?.trim().orEmpty()
             val isFiil = name.contains("FIIL", ignoreCase = true) || FIIL_OUIS.any { addr.startsWith(it) }
             if (!isFiil) return
-            val bleAddr = if (addr.startsWith("B0:F1:A3")) "FF" + addr.substring(2) else addr
             val displayName = name.removePrefix("LE-").ifBlank { "FIIL GS Links" }
-            if (!found.containsKey(bleAddr)) {
-                found[bleAddr] = ScannedBleDevice(bleAddr, "$displayName · $tag", rssi, true)
+            if (!found.containsKey(addr)) {
+                found[addr] = ScannedBleDevice(addr, "$displayName · $tag", rssi, true)
             }
         }
 
@@ -255,11 +259,11 @@ object DirectBleF048Manager {
             _state.update {
                 it.copy(
                     scannedDevices = paired,
-                    address = it.address.ifBlank { paired.first().address },
+                    address = paired.first().address,
                 )
             }
         }
-        val targetAddr = _state.value.address.ifBlank { paired.firstOrNull()?.address.orEmpty() }
+        val targetAddr = paired.firstOrNull()?.address ?: _state.value.address
         if (targetAddr.isNotBlank()) {
             logLine("自动连接已配对 FIIL 耳机：$targetAddr")
             connect(context, targetAddr)
@@ -282,15 +286,15 @@ object DirectBleF048Manager {
         }
         stopScan(context)
         scanMap.clear()
-        // 把已配对设备中的 FIIL 设备也预置进列表（若耳机正走经典蓝牙停发 BLE 广播，自动给出 FF: 开头 BLE 地址）
+        // 把已配对设备中的 FIIL 设备预置进列表（保留经典蓝牙真实地址，优先走原厂 SPP RFCOMM 秒连）
         runCatching {
             adapter.bondedDevices?.forEach { dev ->
                 val n = dev.name ?: ""
                 val addr = dev.address.uppercase(Locale.US)
                 val isFiil = n.contains("FIIL", ignoreCase = true) || FIIL_OUIS.any { addr.startsWith(it) }
                 if (isFiil) {
-                    val bleAddr = if (addr.startsWith("B0:F1:A3")) "FF" + addr.substring(2) else addr
-                    scanMap[bleAddr] = ScannedBleDevice(bleAddr, "$n (配对推算BLE)", -60, true)
+                    val label = n.removePrefix("LE-").ifBlank { "FIIL GS Links" }
+                    scanMap[addr] = ScannedBleDevice(addr, "$label · 手机已配对", -45, true)
                 }
             }
         }
@@ -370,11 +374,110 @@ object DirectBleF048Manager {
             return
         }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(KEY_LAST_ADDR, addr).apply()
-        _state.update { it.copy(connecting = true, connected = false, address = addr, statusText = "正在直连 $addr …") }
+        val myToken = ++connectToken
+        _state.update { it.copy(connecting = true, connected = false, address = addr, statusText = "正在连接 $addr …") }
         logLine("连接 $addr …")
 
+        val preferSpp = !addr.startsWith("FF:")
+        if (preferSpp) {
+            ioExec.execute {
+                connectViaRfcommOrFallbackBle(context.applicationContext, adapter, device, addr, myToken)
+            }
+        } else {
+            connectViaBleGatt(context.applicationContext, device, addr, myToken)
+        }
+    }
+
+    /**
+     * 与原版 FIIL+ 安卓端完全一致的连接方式：
+     * 耳机已通过经典蓝牙连着手机时，直接走自定义 SPP RFCOMM UUID (d52b47bc-2dea-42c4-b26d-20252fceeeb3)，
+     * 无需断开音频、无需暂停播放，0.5 秒内秒连且同时承载 Mate 控制帧与 0x55AA 录音流；
+     * 若 SPP 建连失败再自动回退 BLE GATT。
+     */
+    private fun connectViaRfcommOrFallbackBle(
+        ctx: Context,
+        adapter: android.bluetooth.BluetoothAdapter,
+        device: BluetoothDevice,
+        addr: String,
+        token: Long,
+    ) {
+        logLine("尝试原厂 SPP RFCOMM 连接 ($addr) …")
+        runCatching { adapter.cancelDiscovery() }
+        var sock: android.bluetooth.BluetoothSocket? = null
+        var lastErr: Throwable? = null
+        for (secure in listOf(true, false)) {
+            if (connectToken != token) return
+            try {
+                val s = if (secure) {
+                    device.createRfcommSocketToServiceRecord(UUID_FIIL_SPP)
+                } else {
+                    device.createInsecureRfcommSocketToServiceRecord(UUID_FIIL_SPP)
+                }
+                s.connect()
+                sock = s
+                break
+            } catch (e: Throwable) {
+                lastErr = e
+                runCatching { sock?.close() }
+                sock = null
+            }
+        }
+
+        if (connectToken != token) {
+            runCatching { sock?.close() }
+            return
+        }
+
+        if (sock != null) {
+            rfcommSocket = sock
+            rfcommOut = sock.outputStream
+            val input = sock.inputStream
+            _state.update {
+                it.copy(
+                    connected = true,
+                    connecting = false,
+                    address = addr,
+                    statusText = "已通过经典蓝牙 SPP 连接，正在同步状态…",
+                )
+            }
+            logLine("SPP RFCOMM 已连通 ($addr)，启动读线程与 setUnlock 握手")
+
+            val reader = Thread {
+                val buf = ByteArray(4096)
+                try {
+                    while (connectToken == token && sock.isConnected) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        onRxBytes(buf.copyOf(n))
+                    }
+                } catch (e: Throwable) {
+                    if (connectToken == token) logLine("SPP 读通道断开：${e.message}")
+                } finally {
+                    if (connectToken == token) {
+                        disconnect()
+                    }
+                }
+            }.apply {
+                name = "F048SppReader"
+                isDaemon = true
+                start()
+            }
+            rfcommReadThread = reader
+            runInitialHandshake()
+            return
+        }
+
+        logLine("SPP RFCOMM 连接未成功（${lastErr?.message}），回退 BLE GATT …")
+        val bleAddr = if (addr.startsWith("B0:F1:A3")) "FF" + addr.substring(2) else addr
+        val bleDev = runCatching { adapter.getRemoteDevice(bleAddr) }.getOrNull() ?: device
+        connectViaBleGatt(ctx, bleDev, bleAddr, token)
+    }
+
+    private fun connectViaBleGatt(ctx: Context, device: BluetoothDevice, addr: String, token: Long) {
+        if (connectToken != token) return
+        logLine("尝试 BLE GATT 连接 ($addr) …")
         gatt = try {
-            device.connectGatt(context.applicationContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            device.connectGatt(ctx, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
         } catch (se: SecurityException) {
             _state.update { it.copy(connecting = false, connected = false, statusText = "蓝牙连接权限被系统拒绝，请在系统设置中开启「附近设备」权限") }
             logLine("connectGatt SecurityException: ${se.message}")
@@ -384,12 +487,27 @@ object DirectBleF048Manager {
             logLine("connectGatt 异常: ${e.message}")
             null
         }
+        // 10 秒建连超时保护，避免永远停留在「正在连接」
+        Thread {
+            Thread.sleep(10_000)
+            if (connectToken == token && _state.value.connecting && !_state.value.connected) {
+                logLine("BLE GATT 连接超时（10s），自动取消")
+                disconnect()
+                _state.update { it.copy(statusText = "连接超时 · 请确认耳机已开盖并连上手机蓝牙后重试") }
+            }
+        }.apply { isDaemon = true; start() }
     }
 
     fun disconnect() {
+        connectToken++
         f048Inited = false
         downloadingFile = null
         writeChar = null
+        rfcommOut = null
+        runCatching { rfcommReadThread?.interrupt() }
+        rfcommReadThread = null
+        runCatching { rfcommSocket?.close() }
+        rfcommSocket = null
         synchronized(rxLock) {
             rx55aaBuf = ByteArray(0)
             rxMateBuf = ByteArray(0)
@@ -493,6 +611,17 @@ object DirectBleF048Manager {
 
     private fun sendRaw(label: String, frame: ByteArray, delayMs: Long = 35L) {
         writeExec.execute {
+            val out = rfcommOut
+            if (out != null) {
+                val ok = runCatching {
+                    out.write(frame)
+                    out.flush()
+                    true
+                }.getOrDefault(false)
+                if (!ok) logLine("SPP TX 失败: $label")
+                if (delayMs > 0) Thread.sleep(delayMs)
+                return@execute
+            }
             val g = gatt ?: return@execute
             val c = writeChar ?: return@execute
             val writeType = if ((c.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
@@ -512,7 +641,7 @@ object DirectBleF048Manager {
                     if (g.writeCharacteristic(c)) 0 else -1
                 }
             }.getOrDefault(-2)
-            if (code != 0) logLine("TX 失败($code): $label")
+            if (code != 0) logLine("BLE TX 失败($code): $label")
             if (delayMs > 0) Thread.sleep(delayMs)
         }
     }
