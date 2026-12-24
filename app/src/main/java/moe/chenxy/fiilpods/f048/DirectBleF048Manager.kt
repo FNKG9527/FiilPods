@@ -206,6 +206,66 @@ object DirectBleF048Manager {
         if (!hasBleScanPermission(context)) add(android.Manifest.permission.BLUETOOTH_SCAN)
     }.toTypedArray()
 
+    /**
+     * 自动从手机「已配对设备 + 当前已连接 GATT 设备」中查找 FIIL 耳机（自动把 B0:F1:A3 经典地址转换为 FF:F1:A3 BLE 地址）。
+     * 用户完全无需手动输入蓝牙 MAC 地址。
+     */
+    fun findPairedFiilDevices(context: Context): List<ScannedBleDevice> {
+        if (!hasBleConnectPermission(context)) return emptyList()
+        val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return emptyList()
+        val adapter = bm.adapter ?: return emptyList()
+        val found = LinkedHashMap<String, ScannedBleDevice>()
+
+        fun addIfFiil(nameRaw: String?, addrRaw: String?, tag: String, rssi: Int) {
+            val addr = addrRaw?.uppercase(Locale.US) ?: return
+            val name = nameRaw?.trim().orEmpty()
+            val isFiil = name.contains("FIIL", ignoreCase = true) || FIIL_OUIS.any { addr.startsWith(it) }
+            if (!isFiil) return
+            val bleAddr = if (addr.startsWith("B0:F1:A3")) "FF" + addr.substring(2) else addr
+            val displayName = name.removePrefix("LE-").ifBlank { "FIIL GS Links" }
+            if (!found.containsKey(bleAddr)) {
+                found[bleAddr] = ScannedBleDevice(bleAddr, "$displayName · $tag", rssi, true)
+            }
+        }
+
+        // 1. 已连接的 GATT 设备优先
+        runCatching {
+            bm.getConnectedDevices(BluetoothProfile.GATT).forEach { dev ->
+                addIfFiil(dev.name, dev.address, "系统已连接", -40)
+            }
+        }
+        // 2. 系统已配对蓝牙列表（包含经典蓝牙配对的 FIIL GS Links）
+        runCatching {
+            adapter.bondedDevices?.forEach { dev ->
+                addIfFiil(dev.name, dev.address, "手机已配对", -55)
+            }
+        }
+        return found.values.toList()
+    }
+
+    /**
+     * 启动时自动发现并连接已配对或上次连过的 FIIL 耳机（免手动输地址）。
+     */
+    fun autoConnectIfPossible(context: Context) {
+        init(context)
+        if (_state.value.connected || _state.value.connecting) return
+        if (!hasBleConnectPermission(context)) return
+        val paired = findPairedFiilDevices(context)
+        if (paired.isNotEmpty()) {
+            _state.update {
+                it.copy(
+                    scannedDevices = paired,
+                    address = it.address.ifBlank { paired.first().address },
+                )
+            }
+        }
+        val targetAddr = _state.value.address.ifBlank { paired.firstOrNull()?.address.orEmpty() }
+        if (targetAddr.isNotBlank()) {
+            logLine("自动连接已配对 FIIL 耳机：$targetAddr")
+            connect(context, targetAddr)
+        }
+    }
+
     fun startScan(context: Context) {
         init(context)
         if (!hasBleScanPermission(context) || !hasBleConnectPermission(context)) {
@@ -435,19 +495,24 @@ object DirectBleF048Manager {
         writeExec.execute {
             val g = gatt ?: return@execute
             val c = writeChar ?: return@execute
-            val ok = runCatching {
+            val writeType = if ((c.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            } else {
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            }
+            val code = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    g.writeCharacteristic(c, frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) == 0
+                    g.writeCharacteristic(c, frame, writeType)
                 } else {
                     @Suppress("DEPRECATION")
-                    c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    c.writeType = writeType
                     @Suppress("DEPRECATION")
                     c.value = frame
                     @Suppress("DEPRECATION")
-                    g.writeCharacteristic(c)
+                    if (g.writeCharacteristic(c)) 0 else -1
                 }
-            }.getOrDefault(false)
-            if (!ok) logLine("TX 失败: $label")
+            }.getOrDefault(-2)
+            if (code != 0) logLine("TX 失败($code): $label")
             if (delayMs > 0) Thread.sleep(delayMs)
         }
     }
@@ -529,7 +594,7 @@ object DirectBleF048Manager {
 
     fun sendMedia(action: String) {
         val frame = when (action) {
-            "play" -> buildMateFrame(33, 2)
+            "play", "play_pause" -> buildMateFrame(33, 2)
             "pause" -> buildMateFrame(33, 3)
             "prev" -> buildMateFrame(33, 4)
             "next" -> buildMateFrame(33, 5)
@@ -656,7 +721,9 @@ object DirectBleF048Manager {
                     _state.update { it.copy(liveRecording = true, recordingStatus = "实时录音中：0.0 秒…") }
                     logLine("实时 BLE 录音已启动")
                 } else {
-                    _state.update { it.copy(recordingStatus = "启动录音被拒绝 (status=$st)") }
+                    val hint = if (st == 7) "（请先关闭「蓝牙畅连」，F048 畅连与录音互斥）" else ""
+                    _state.update { it.copy(liveRecording = false, recordingStatus = "启动录音被拒绝 status=$st$hint") }
+                    logLine("启动录音被拒绝 status=$st$hint")
                 }
             }
             F048RecordingProtocol.SUB_AUDIO_STREAM -> {

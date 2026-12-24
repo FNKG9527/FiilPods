@@ -108,6 +108,7 @@ fun FiilPlusF048App(
     var currentTab by remember { mutableStateOf(FiilPlusTab.HOME) }
     var showBleDialog by remember { mutableStateOf(false) }
     var showAiResultDialog by remember { mutableStateOf(false) }
+    var showInterpretScreen by remember { mutableStateOf(false) }
 
     // AI 转写状态与配置（跨 Tab 共享）
     var aiConfig by remember { mutableStateOf(AiTranscribeClient.loadConfig(context)) }
@@ -118,6 +119,7 @@ fun FiilPlusF048App(
 
     LaunchedEffect(Unit) {
         DirectBleF048Manager.init(context)
+        DirectBleF048Manager.autoConnectIfPossible(context)
     }
 
     fun startAiTranscribe(file: File) {
@@ -153,6 +155,11 @@ fun FiilPlusF048App(
                 aiBusy = false
             }
         }
+    }
+
+    if (showInterpretScreen) {
+        FiilPlusInterpretScreen(onBack = { showInterpretScreen = false })
+        return
     }
 
     Box(
@@ -193,6 +200,7 @@ fun FiilPlusF048App(
                         state = state,
                         onConnectClick = { showBleDialog = true },
                         onTranscribeFile = { startAiTranscribe(it) },
+                        onOpenInterpret = { showInterpretScreen = true },
                         onOpenAiSettings = { currentTab = FiilPlusTab.SET },
                         onShowLastAiResult = if (aiResultText.isNotBlank()) {
                             { showAiResultDialog = true }
@@ -287,9 +295,9 @@ private fun FiilPlusTopBar(
                 )
                 Text(
                     text = when {
-                        state.connected -> "已直连 · ${state.address}"
-                        state.connecting -> "正在连接 BLE..."
-                        else -> "未连接 · 点击右侧连接耳机"
+                        state.connected -> "已连接 · 蓝牙状态正常"
+                        state.connecting -> "正在自动连接耳机..."
+                        else -> "未连接 · 点击右侧选择耳机"
                     },
                     fontSize = 10.sp,
                     color = FiilColors.GoldDim,
@@ -685,6 +693,7 @@ private fun FiilPlusVoiceTab(
     state: F048DirectState,
     onConnectClick: () -> Unit,
     onTranscribeFile: (File) -> Unit,
+    onOpenInterpret: () -> Unit,
     onOpenAiSettings: () -> Unit,
     onShowLastAiResult: (() -> Unit)?,
 ) {
@@ -735,7 +744,21 @@ private fun FiilPlusVoiceTab(
                     fontWeight = FontWeight.Medium,
                     color = FiilColors.Gold,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(FiilColors.Gold)
+                            .clickable { onOpenInterpret() }
+                            .padding(horizontal = 9.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = "同声传译",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = FiilColors.DarkOnGold,
+                        )
+                    }
                     if (onShowLastAiResult != null) {
                         Box(
                             modifier = Modifier
@@ -842,29 +865,31 @@ private fun FiilPlusVoiceTab(
                 onSelect = { filterTab = it },
             )
 
-            // ── 实时录音/下载进度条 ─────────────────────────────────────────────
-            if (state.liveRecording || state.downloadProgress.isNotBlank()) {
+            // ── 实时录音/下载/拒绝状态提示条 ─────────────────────────────────────
+            val hasRecMsg = state.recordingStatus.isNotBlank() && state.recordingStatus != "空闲"
+            if (state.liveRecording || state.downloadProgress.isNotBlank() || hasRecMsg) {
                 Spacer(Modifier.height(8.dp))
+                val isError = state.recordingStatus.contains("拒绝") || state.recordingStatus.contains("失败")
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(6.dp))
-                        .background(if (state.liveRecording) FiilColors.RedGlow else FiilColors.SurfaceDark)
+                        .background(if (state.liveRecording || isError) FiilColors.RedGlow else FiilColors.SurfaceDark)
                         .border(
                             0.5.dp,
-                            if (state.liveRecording) FiilColors.Red else FiilColors.Gold,
+                            if (state.liveRecording || isError) FiilColors.Red else FiilColors.Gold,
                             RoundedCornerShape(6.dp),
                         )
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                 ) {
                     Text(
-                        text = if (state.liveRecording) {
-                            "● 正在蓝牙实时录音 · ${state.recordingStatus}"
-                        } else {
-                            "↓ ${state.downloadProgress}"
+                        text = when {
+                            state.liveRecording -> "● 正在蓝牙实时录音 · ${state.recordingStatus}"
+                            hasRecMsg && (isError || state.downloadProgress.isBlank()) -> state.recordingStatus
+                            else -> "↓ ${state.downloadProgress}"
                         },
                         fontSize = 12.sp,
-                        color = if (state.liveRecording) FiilColors.TextWhite else FiilColors.Gold,
+                        color = if (state.liveRecording || isError) FiilColors.TextWhite else FiilColors.Gold,
                     )
                 }
             }
@@ -2021,6 +2046,7 @@ private fun BleConnectDialog(
 ) {
     val context = LocalContext.current
     var addrInput by remember(state.address) { mutableStateOf(state.address) }
+    var showManualInput by remember { mutableStateOf(false) }
     var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var permDenied by remember { mutableStateOf(DirectBleF048Manager.missingBlePermissions(context).isNotEmpty()) }
 
@@ -2049,12 +2075,19 @@ private fun BleConnectDialog(
         }
     }
 
+    // 打开弹窗时若已有权限且未连接，自动刷新手机已配对的 FIIL 耳机并开始扫描
+    LaunchedEffect(Unit) {
+        if (DirectBleF048Manager.missingBlePermissions(context).isEmpty() && !state.connected && !state.scanning) {
+            DirectBleF048Manager.startScan(context)
+        }
+    }
+
     Dialog(onDismissRequest = onDismiss) {
         FiilCard(contentPadding = 16.dp) {
-            Text(text = "FIIL GS Links 蓝牙直连", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = FiilColors.Gold)
+            Text(text = "选择 FIIL 耳机", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = FiilColors.Gold)
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "免 Root 直连耳机 BLE GATT（若正播放音乐，可先暂停播放让 BLE 广播恢复）。",
+                text = "会自动发现手机已配对及附近的 FIIL 耳机，点一下即可连接（无需手动输地址）。",
                 fontSize = 11.sp,
                 color = FiilColors.GoldDim,
             )
@@ -2091,13 +2124,91 @@ private fun BleConnectDialog(
             FiilGoldDivider()
             Spacer(Modifier.height(10.dp))
 
-            FiilDarkInput(
-                label = "BLE 地址（支持 FF: 或 B0: 前缀）",
-                value = addrInput,
-                onValueChange = { addrInput = it },
-                placeholder = "如 FF:F1:A3:xx:xx:xx",
-            )
-            Spacer(Modifier.height(10.dp))
+            // ── 已配对与附近发现的耳机列表（首选友好交互）────────────────────────
+            val fiilDevices = state.scannedDevices.filter { it.isFiil }
+            val displayList = if (fiilDevices.isNotEmpty()) fiilDevices else state.scannedDevices.take(5)
+
+            if (displayList.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(FiilColors.SurfaceDark)
+                        .padding(14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (state.scanning) {
+                            "正在搜索已配对与附近的 FIIL 耳机…"
+                        } else {
+                            "暂未发现 FIIL 耳机\n请确认耳机已开盖或已在手机蓝牙中配对，再点「重新搜索」"
+                        },
+                        fontSize = 12.sp,
+                        color = FiilColors.TextMuted,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 18.sp,
+                    )
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    displayList.take(5).forEach { dev ->
+                        val isCurrent = state.connected && state.address.equals(dev.address, ignoreCase = true)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isCurrent) FiilColors.Gold.copy(alpha = 0.16f) else FiilColors.SurfaceDark)
+                                .border(
+                                    0.8.dp,
+                                    if (dev.isFiil || isCurrent) FiilColors.Gold else FiilColors.CardBorder,
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .clickable {
+                                    addrInput = dev.address
+                                    ensureBlePermThen {
+                                        DirectBleF048Manager.connect(context, dev.address)
+                                        onDismiss()
+                                    }
+                                }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = dev.name.ifBlank { "FIIL 耳机" },
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (dev.isFiil) FiilColors.Gold else FiilColors.TextWhite,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = if (isCurrent) "当前已连接" else "点击一键直连",
+                                    fontSize = 11.sp,
+                                    color = if (isCurrent) FiilColors.Green else FiilColors.TextMuted,
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (isCurrent) FiilColors.SurfaceDark else FiilColors.Gold)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = if (isCurrent) "已连接" else "连接",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isCurrent) FiilColors.Gold else FiilColors.DarkOnGold,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2119,78 +2230,65 @@ private fun BleConnectDialog(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (state.scanning) "停止扫描" else "扫描设备",
+                        text = if (state.scanning) "停止搜索" else "重新搜索",
                         fontSize = 13.sp,
                         color = FiilColors.Gold,
                     )
                 }
+                if (state.connected) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(19.dp))
+                            .background(FiilColors.Red)
+                            .clickable {
+                                DirectBleF048Manager.disconnect()
+                                onDismiss()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(text = "断开连接", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = FiilColors.TextWhite)
+                    }
+                }
+            }
+
+            // ── 折叠式高级选项：手动输入地址（默认隐藏，避免干扰普通用户）────────────
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = if (showManualInput) "收起手动输入 ▴" else "高级：手动输入 BLE 地址 ▾",
+                fontSize = 11.sp,
+                color = FiilColors.GoldDim,
+                modifier = Modifier.clickable { showManualInput = !showManualInput },
+            )
+            if (showManualInput) {
+                Spacer(Modifier.height(8.dp))
+                FiilDarkInput(
+                    label = "BLE 地址（支持 FF: 或 B0: 前缀）",
+                    value = addrInput,
+                    onValueChange = { addrInput = it },
+                    placeholder = "如 FF:F1:A3:xx:xx:xx",
+                )
+                Spacer(Modifier.height(8.dp))
                 Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(19.dp))
-                        .background(if (state.connected) FiilColors.Red else FiilColors.Gold)
+                        .fillMaxWidth()
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(FiilColors.Gold)
                         .clickable {
-                            if (state.connected) {
-                                DirectBleF048Manager.disconnect()
-                            } else if (addrInput.isNotBlank()) {
+                            if (addrInput.isNotBlank()) {
                                 ensureBlePermThen {
                                     DirectBleF048Manager.connect(context, addrInput)
                                     onDismiss()
                                 }
                             } else {
-                                Toast.makeText(context, "请先扫描或输入地址", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "请输入有效地址", Toast.LENGTH_SHORT).show()
                             }
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = if (state.connected) "断开连接" else "立即连接",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (state.connected) FiilColors.TextWhite else FiilColors.DarkOnGold,
-                    )
-                }
-            }
-
-            if (state.scannedDevices.isNotEmpty()) {
-                Spacer(Modifier.height(12.dp))
-                Text(text = "发现的 BLE 设备（点击直连）", fontSize = 11.sp, color = FiilColors.GoldDim)
-                Spacer(Modifier.height(6.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    state.scannedDevices.take(5).forEach { dev ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(FiilColors.SurfaceDark)
-                                .border(
-                                    0.5.dp,
-                                    if (dev.isFiil) FiilColors.Gold else FiilColors.CardBorder,
-                                    RoundedCornerShape(8.dp),
-                                )
-                                .clickable {
-                                    addrInput = dev.address
-                                    ensureBlePermThen {
-                                        DirectBleF048Manager.connect(context, dev.address)
-                                        onDismiss()
-                                    }
-                                }
-                                .padding(10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column {
-                                Text(
-                                    text = dev.name.ifBlank { "未知 BLE 设备" },
-                                    fontSize = 13.sp,
-                                    color = if (dev.isFiil) FiilColors.Gold else FiilColors.TextWhite,
-                                )
-                                Text(text = dev.address, fontSize = 11.sp, color = FiilColors.TextMuted)
-                            }
-                            Text(text = "${dev.rssi} dBm", fontSize = 11.sp, color = FiilColors.GoldDim)
-                        }
-                    }
+                    Text(text = "按地址直连", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FiilColors.DarkOnGold)
                 }
             }
         }

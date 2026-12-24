@@ -78,8 +78,8 @@ android {
         //   ④ 设置页注入卡与模块详情页文案口径统一（读取中 / 已启用 / 未回报授权位 / 未解锁）。
         //   随后两轮代码审查只修「加了没生效」与「加了有 bug」，不加功能：
         //   死分支、去重吞广播、乐观更新回不来、注册/发广播未兜异常等共 16 处。
-        versionCode = 20
-        versionName = "4.1.1-f048"
+        versionCode = 21
+        versionName = "4.2.0-f048"
         buildConfigField("long", "BUILD_TIMESTAMP", System.currentTimeMillis().toString())
     }
 
@@ -157,6 +157,10 @@ dependencies {
     implementation(libs.miuix.nav)
     // HyperOS 焦点通知（超级岛）API —— 从 OppoPods 移植的 FocusIslandUtil 依赖它
     implementation(libs.focus.api)
+
+    // 同声传译双引擎：OkHttp (Gemini Multimodal Live WebSocket) + Google ML Kit 端侧离线翻译
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.mlkit:translate:17.0.3")
 
     testImplementation(libs.junit)
 }
