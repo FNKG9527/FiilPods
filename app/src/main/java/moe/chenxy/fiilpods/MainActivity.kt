@@ -25,6 +25,20 @@ class MainActivity : ComponentActivity() {
         val crashExportGate = CrashExportGate()
     }
 
+    private fun requestBlePermissionsIfNeeded() {
+        val needed = buildList {
+            if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                add(android.Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                add(android.Manifest.permission.BLUETOOTH_SCAN)
+            }
+        }
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed.toTypedArray(), 10048)
+        }
+    }
+
     override fun attachBaseContext(newBase: Context) {
         AppLocale.rememberDeviceLocale(newBase)
         AppLocale.apply(newBase, newBase.getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE).getInt("app_language", AppLocale.SYSTEM))
@@ -47,6 +61,7 @@ class MainActivity : ComponentActivity() {
         // （用户 m27504 Bug 2 的根因之一）。必须在 super.onCreate() 之后、
         // 且 Activity 尚未 STARTED 时注册 launcher，所以放在这里。
         moe.chenxy.fiilpods.utils.NotifPermission.ensure(this)
+        requestBlePermissionsIfNeeded()
 
         setContent {
             val prefs = remember { getSharedPreferences(ConfigManager.PREFS_NAME, Context.MODE_PRIVATE) }

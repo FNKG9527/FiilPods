@@ -12,7 +12,7 @@ android {
 
     defaultConfig {
         applicationId = "io.github.fnkg9527.fiilpods"
-        minSdk = 35
+        minSdk = 33
         targetSdk = 36
         // v2：修复 Mate 机型无法切换模式（GAIA/Mate 协议族分流）、补齐模块内日志抓取。
         // v1 的源码与产物完整保留在 dist/v1-src 与 dist/FiilPods-v1.0.0-*.apk。
