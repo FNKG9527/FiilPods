@@ -71,10 +71,14 @@ class MainActivity : ComponentActivity() {
             val blurBottomBar = remember { mutableStateOf(prefs.getBoolean("blur_bottom_bar", false)) }
             val appLanguage = remember { mutableStateOf(prefs.getInt("app_language", AppLocale.SYSTEM)) }
             val systemDark = isSystemInDarkTheme()
-            val darkMode = when (themeMode.value) {
-                1 -> false
-                2 -> true
-                else -> systemDark
+            val darkMode = if (FiilPodsApp.xposedService == null) {
+                true
+            } else {
+                when (themeMode.value) {
+                    1 -> false
+                    2 -> true
+                    else -> systemDark
+                }
             }
 
             DisposableEffect(darkMode) {
