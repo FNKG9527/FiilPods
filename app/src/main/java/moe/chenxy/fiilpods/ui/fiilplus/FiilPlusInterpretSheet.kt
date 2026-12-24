@@ -297,10 +297,28 @@ fun FiilPlusInterpretScreen(
 
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = if (state.speakingNow) "🔊 正在耳机播报译文（麦克风自动静音防自激）" else state.statusText,
+                    text = if (state.speakingNow) "正在耳机播报译文（麦克风自动静音防自激）" else state.statusText,
                     fontSize = 11.sp,
                     color = if (state.running) FiilColors.Gold else FiilColors.TextMuted,
                 )
+                if (state.running) {
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(FiilColors.SurfaceDeep),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(fraction = state.micLevel.coerceIn(0.03f, 1f))
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(FiilColors.Gold),
+                        )
+                    }
+                }
             }
 
             // ── 双语实时字幕区 ──────────────────────────────────────────────────

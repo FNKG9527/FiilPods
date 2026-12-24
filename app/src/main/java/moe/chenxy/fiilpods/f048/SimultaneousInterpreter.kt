@@ -87,6 +87,7 @@ data class InterpretState(
     val ttsEnabled: Boolean = true,
     val antiEchoGate: Boolean = true,
     val speakingNow: Boolean = false,
+    val micLevel: Float = 0f,
     val downloadedLangs: Set<String> = emptySet(),
     val downloadingModels: Boolean = false,
     val entries: List<InterpretEntry> = emptyList(),
@@ -111,6 +112,8 @@ object SimultaneousInterpreter {
 
     // Offline engine components
     private var speechRecognizer: SpeechRecognizer? = null
+    private var usingOnDeviceRecognizer = false
+    private var preferOfflineAsr = true
     private var translator: Translator? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -393,14 +396,16 @@ object SimultaneousInterpreter {
         }
     }
 
-    private fun launchSpeechRecognizerLoop(ctx: Context) {
-        val onDeviceOk = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+    private fun launchSpeechRecognizerLoop(ctx: Context, forceStandard: Boolean = false) {
+        val onDeviceOk = !forceStandard &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
             runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx) }.getOrDefault(false)
         val cloudOrSysOk = runCatching { SpeechRecognizer.isRecognitionAvailable(ctx) }.getOrDefault(false)
         if (!onDeviceOk && !cloudOrSysOk) {
             _state.update {
                 it.copy(
                     running = false,
+                    micLevel = 0f,
                     statusText = "本机未找到系统语音识别引擎（请在系统设置→语音输入中启用 Google 语音识别与合成，或切到 Gemini Live 在线）",
                 )
             }
@@ -409,22 +414,38 @@ object SimultaneousInterpreter {
         }
         runCatching { speechRecognizer?.destroy() }
         val sr = if (onDeviceOk && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            usingOnDeviceRecognizer = true
+            preferOfflineAsr = true
             runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx) }.getOrElse {
+                usingOnDeviceRecognizer = false
                 SpeechRecognizer.createSpeechRecognizer(ctx)
             }
         } else {
+            usingOnDeviceRecognizer = false
+            preferOfflineAsr = !forceStandard
             SpeechRecognizer.createSpeechRecognizer(ctx)
         }
         speechRecognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                _state.update { it.copy(statusText = "纯离线同传监听中（${it.langPair.label}）…") }
+                val modeTag = if (preferOfflineAsr) "离线ASR" else "系统ASR"
+                _state.update { it.copy(statusText = "正在监听（${it.langPair.label} · $modeTag）请直接说话…") }
             }
 
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBeginningOfSpeech() {
+                _state.update { it.copy(statusText = "检测到说话声音，正在识别（${it.langPair.label}）…") }
+            }
+
+            override fun onRmsChanged(rmsdB: Float) {
+                // rmsdB 通常在 -2f..10f 之间，归一化到 0f..1f 给实时音量条使用
+                val norm = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                _state.update { it.copy(micLevel = norm) }
+            }
+
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
+            override fun onEndOfSpeech() {
+                _state.update { it.copy(micLevel = 0f) }
+            }
 
             override fun onPartialResults(partialResults: Bundle?) {
                 if (_state.value.antiEchoGate && (isTtsSpeaking.get() || System.currentTimeMillis() < ttsEndGuardUntilMs.get())) {
@@ -437,6 +458,7 @@ object SimultaneousInterpreter {
             }
 
             override fun onResults(results: Bundle?) {
+                _state.update { it.copy(micLevel = 0f) }
                 val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()
                 if (text.isNotBlank() && !(_state.value.antiEchoGate && isTtsSpeaking.get())) {
                     _state.update { it.copy(partialSource = text, partialTarget = "离线翻译中…") }
@@ -461,10 +483,33 @@ object SimultaneousInterpreter {
             }
 
             override fun onError(error: Int) {
+                _state.update { it.copy(micLevel = 0f) }
                 if (!isActive.get()) return
                 if (isTtsSpeaking.get()) return
-                val delayMs = if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) 180L else 650L
-                mainHandler.postDelayed({ startListeningOnce(ctx) }, delayMs)
+                if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    mainHandler.postDelayed({ startListeningOnce(ctx) }, 220L)
+                    return
+                }
+                val errName = when (error) {
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "网络超时"
+                    SpeechRecognizer.ERROR_AUDIO -> "麦克风采集错误"
+                    SpeechRecognizer.ERROR_SERVER -> "识别服务异常"
+                    SpeechRecognizer.ERROR_CLIENT -> "客户端错误"
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "缺少录音权限"
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "识别器正忙"
+                    12 -> "离线语音识别包未下载"
+                    13 -> "不支持当前离线语种"
+                    else -> "错误码 $error"
+                }
+                // 若离线端侧识别器报错（常见 12/13/2/4），自动回退到标准系统语音识别器（不强求离线 ASR 包）
+                if (usingOnDeviceRecognizer || preferOfflineAsr) {
+                    _state.update { it.copy(statusText = "离线语音识别不可用（$errName），正在自动切换系统识别引擎…") }
+                    preferOfflineAsr = false
+                    mainHandler.postDelayed({ launchSpeechRecognizerLoop(ctx, forceStandard = true) }, 350L)
+                } else {
+                    _state.update { it.copy(statusText = "语音识别异常（$errName），正在重试…（也可切到 Gemini Live 在线）") }
+                    mainHandler.postDelayed({ startListeningOnce(ctx) }, 900L)
+                }
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -480,10 +525,14 @@ object SimultaneousInterpreter {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, pair.srcAsrTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            if (preferOfflineAsr) {
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         }
-        runCatching { sr.startListening(intent) }
+        runCatching { sr.startListening(intent) }.onFailure { e ->
+            _state.update { it.copy(statusText = "启动语音识别失败：${e.message}") }
+        }
     }
 
     // ========================================================================
@@ -644,6 +693,17 @@ object SimultaneousInterpreter {
             while (isActive.get() && !Thread.currentThread().isInterrupted) {
                 val n = rec.read(buf, 0, buf.size)
                 if (n <= 0) continue
+                // 计算 16-bit PCM 音量给实时音量条反馈
+                var sumSq = 0.0
+                val samples = n / 2
+                for (i in 0 until samples) {
+                    val lo = buf[i * 2].toInt() and 0xFF
+                    val hi = buf[i * 2 + 1].toInt()
+                    val s = ((hi shl 8) or lo).toDouble() / 32768.0
+                    sumSq += s * s
+                }
+                val rms = kotlin.math.sqrt(sumSq / samples.coerceAtLeast(1)).toFloat()
+                _state.update { it.copy(micLevel = (rms * 5f).coerceIn(0f, 1f)) }
                 // 开放式耳机防回声半双工门控：正在播放译文语音期间跳过上行麦克风帧
                 if (_state.value.antiEchoGate && System.currentTimeMillis() < ttsEndGuardUntilMs.get()) {
                     continue
@@ -671,6 +731,11 @@ object SimultaneousInterpreter {
 
     private fun handleGeminiLiveMessage(raw: String) {
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        obj.optJSONObject("error")?.let { err ->
+            val msg = err.optString("message", err.toString())
+            _state.update { it.copy(statusText = "Gemini Live 返回错误：$msg") }
+            return
+        }
         val sc = obj.optJSONObject("serverContent") ?: return
 
         sc.optJSONObject("inputTranscription")?.optString("text")?.takeIf { it.isNotBlank() }?.let { t ->
